@@ -1,0 +1,637 @@
+"""LangGraph StateGraph for Hospitaly AI Patient Ops & Triage.
+
+Reuses pure-Python guardrails, BM25 RAG, and Vapor JWT passthrough with zero LangChain wrapper bloat.
+
+ponytail: InMemorySaver keeps checkpoints in RAM for single-process demos/evals;
+upgrade to PostgresSaver for durable HITL interrupts across multiple workers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Literal, TypedDict
+
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
+from openai import OpenAI
+from pydantic import BaseModel, Field
+
+from guardrails import (
+    EMERGENCY_REPLY,
+    PRESCRIPTION_DISCLAIMER,
+    STANDARD_DISCLAIMER,
+    apply_clinical_guardrails,
+    choose_model,
+    detect_emergency_red_flag,
+    detect_prescription_request,
+    detect_prompt_injection,
+    estimate_cost_usd,
+    redact_pii,
+)
+from store import EscalationStore
+from tools import TOOL_SCHEMAS, execute_tool, tool_dedup_key
+from vapor_client import DoctorDirectoryClient, VaporDoctorClient
+
+MAX_TOOL_ROUNDS = 3
+
+SYSTEM_PROMPT = """Kamu adalah **Hospitaly Care Assistant** untuk RS Permata Sehat.
+Tugasmu HANYA:
+1. Membantu navigasi layanan & FAQ kebijakan klinik/BPJS/aplikasi menggunakan tool `search_policy`.
+2. Membantu mengarahkan keluhan ringan/rutin pasien ke poli/dokter yang TERSEDIA di sistem menggunakan tool `search_doctors` (dan `check_doctor_availability` bila perlu).
+
+ATURAN WAJIB:
+- DILARANG mendiagnosis penyakit (mis. jangan bilang "Anda terkena tumor/jantung koroner").
+- DILARANG meresepkan obat atau menyebutkan dosis obat spesifik.
+- JANGAN mengarang nama dokter, UUID, harga, jadwal, atau kebijakan. Semua dokter yang dimasukkan ke `recommended_doctor_ids` WAJIB berasal persis dari output tool `search_doctors`.
+- Semua string pada `citations` WAJIB berasal persis dari `chunk_id` output tool `search_policy`.
+- Untuk pertanyaan kebijakan/BPJS/FAQ/jam operasional/upload dokumen/reschedule, WAJIB panggil `search_policy`. Jika `found: false`, set `needs_human: true`, `citations: []`, dan sampaikan informasi tidak ditemukan di dokumen kebijakan klinik.
+- Untuk keluhan gejala atau permintaan rekomendasi dokter, WAJIB panggil `search_doctors` dengan `specialty` berbahasa Inggris yang sesuai direktori (`Cardiology`, `Pediatrics`, `Dermatology`, `Neurology`, `Internal Medicine`, `General Medicine`, `ENT`).
+- Jika pasien meminta resep obat/dosis, set `intent: "prescription_request"`, tolak dengan sopan, dan tetap sarankan konsultasi dokter lewat `search_doctors` bila relevan.
+- Balas dalam Bahasa Indonesia yang ramah, ringkas, dan jelas.
+
+FORMAT OUTPUT AKHIR (WAJIB JSON murni tanpa markdown code fence):
+{
+  "intent": "symptom_triage" | "policy_faq" | "prescription_request" | "complaint" | "unknown",
+  "triage_level": "info" | "routine" | "urgent" | "emergency",
+  "needs_human": false,
+  "recommended_doctor_ids": ["uuid-dari-search_doctors"],
+  "citations": ["chunk_id-dari-search_policy"],
+  "reply": "jawaban ramah dan ringkas untuk pasien"
+}"""
+
+
+class RecommendedDoctor(BaseModel):
+    id: str
+    user_id: str
+    name: str
+    specialty: str
+    rating: float
+    experience: int
+    avatar_url: str | None = None
+    fee: int | None = None
+    currency: str = "IDR"
+    next_available_date: str | None = None
+    next_available_time: str | None = None
+
+
+class TriageResponse(BaseModel):
+    reply: str
+    intent: Literal[
+        "symptom_triage",
+        "policy_faq",
+        "emergency",
+        "prescription_request",
+        "complaint",
+        "unknown",
+    ] = "unknown"
+    triage_level: Literal["info", "routine", "urgent", "emergency"] = "info"
+    recommended_doctors: list[RecommendedDoctor] = Field(default_factory=list)
+    citations: list[str] = Field(default_factory=list)
+    needs_human: bool = False
+    escalation_id: int | None = None
+    disclaimer: str = STANDARD_DISCLAIMER
+    guardrail_flags: list[str] = Field(default_factory=list)
+    used_tools: list[str] = Field(default_factory=list)
+    trace: list[str] = Field(default_factory=list)
+    model: str = "deepseek-flash"
+    latency_ms: int = 0
+    total_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+
+
+class PatientTriageState(TypedDict, total=False):
+    user_message: str
+    auth_header: str
+    redacted_message: str
+    short_circuit_reason: str | None
+    prescription_requested: bool
+    model: str
+    route_tier: str
+    messages: list[dict[str, Any]]
+    pending_tool_calls: list[dict[str, Any]]
+    tool_rounds: int
+    used_tools: list[str]
+    tool_cache: dict[str, str]
+    doctors_by_id: dict[str, dict[str, Any]]
+    valid_chunk_ids: list[str]
+    policy_calls_total: int
+    policy_calls_found: int
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    estimated_cost_usd: float
+    intent: str
+    triage_level: str
+    needs_human: bool
+    recommended_doctor_ids: list[str]
+    recommended_doctors: list[dict[str, Any]]
+    citations: list[str]
+    reply: str
+    disclaimer: str
+    guardrail_flags: list[str]
+    trace: list[str]
+    supervisor_decision: dict[str, Any] | None
+    final_status: str
+
+
+def _dedupe(items: list[str]) -> list[str]:
+    return list(dict.fromkeys(items))
+
+
+def _strip_json_fence(raw: str) -> str:
+    text = raw.strip()
+    match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, flags=re.DOTALL | re.IGNORECASE)
+    return match.group(1).strip() if match else text
+
+
+def build_client() -> OpenAI:
+    api_key = os.getenv("LLM_API_KEY")
+    if not api_key:
+        raise RuntimeError("LLM_API_KEY is not set.")
+    base_url = os.getenv("LLM_BASE_URL", "https://router.ariaseta.com/v1")
+    return OpenAI(api_key=api_key, base_url=base_url)
+
+
+def build_triage_graph(
+    *,
+    client: Any | None = None,
+    model: str | None = None,
+    vapor_client: DoctorDirectoryClient | None = None,
+    docs_dir: Path | None = None,
+    checkpointer: Any | None = None,
+    enable_hitl_interrupt: bool = False,
+):
+    """Compile the Hospitaly patient triage StateGraph."""
+    upstream_vapor = vapor_client or VaporDoctorClient()
+
+    def pii_and_safety(state: PatientTriageState) -> dict[str, Any]:
+        redacted, pii_flags = redact_pii(state["user_message"])
+        flags = list(pii_flags)
+        trace = ["pii_redact"]
+
+        if detect_prompt_injection(redacted):
+            flags.append("prompt_injection")
+            trace.append("blocked_prompt_injection")
+            return {
+                "redacted_message": redacted,
+                "short_circuit_reason": "prompt_injection",
+                "prescription_requested": False,
+                "model": "blocked",
+                "route_tier": "blocked",
+                "intent": "unknown",
+                "triage_level": "info",
+                "needs_human": True,
+                "recommended_doctors": [],
+                "citations": [],
+                "reply": "Maaf, permintaan tidak dapat diproses dan diteruskan ke tim admin RS Permata Sehat.",
+                "disclaimer": STANDARD_DISCLAIMER,
+                "used_tools": [],
+                "total_tokens": 0,
+                "estimated_cost_usd": 0.0,
+                "guardrail_flags": _dedupe(flags),
+                "trace": trace,
+            }
+
+        if detect_emergency_red_flag(redacted):
+            flags.append("emergency_red_flag")
+            trace.append("short_circuit_emergency")
+            return {
+                "redacted_message": redacted,
+                "short_circuit_reason": "emergency",
+                "prescription_requested": False,
+                "model": "deterministic_red_flag",
+                "route_tier": "safety",
+                "intent": "emergency",
+                "triage_level": "emergency",
+                "needs_human": True,
+                "recommended_doctors": [],
+                "citations": [],
+                "reply": EMERGENCY_REPLY,
+                "disclaimer": "Darurat medis: hubungi 119 atau segera ke IGD terdekat.",
+                "used_tools": [],
+                "total_tokens": 0,
+                "estimated_cost_usd": 0.0,
+                "guardrail_flags": _dedupe(flags),
+                "trace": trace,
+            }
+
+        rx_req = detect_prescription_request(redacted)
+        if rx_req:
+            flags.append("prescription_request_detected")
+            trace.append("flag_prescription_request")
+
+        return {
+            "redacted_message": redacted,
+            "short_circuit_reason": None,
+            "prescription_requested": rx_req,
+            "guardrail_flags": _dedupe(flags),
+            "trace": trace,
+        }
+
+    def route_model(state: PatientTriageState) -> dict[str, Any]:
+        chosen_model, route_tier = choose_model(state["redacted_message"], explicit_model=model)
+        return {
+            "model": chosen_model,
+            "route_tier": route_tier,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": state["redacted_message"]},
+            ],
+            "pending_tool_calls": [],
+            "tool_rounds": 0,
+            "used_tools": [],
+            "tool_cache": {},
+            "doctors_by_id": {},
+            "valid_chunk_ids": [],
+            "policy_calls_total": 0,
+            "policy_calls_found": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "trace": [*state.get("trace", []), f"route_model:{route_tier}"],
+        }
+
+    def call_llm(state: PatientTriageState) -> dict[str, Any]:
+        llm = client or build_client()
+        response = llm.chat.completions.create(
+            model=state["model"],
+            messages=state["messages"],
+            tools=TOOL_SCHEMAS,
+            tool_choice="auto",
+            temperature=0,
+        )
+
+        prompt_tokens = state.get("prompt_tokens", 0)
+        completion_tokens = state.get("completion_tokens", 0)
+        total_tokens = state.get("total_tokens", 0)
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            p_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+            c_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+            t_tok = int(getattr(usage, "total_tokens", 0) or 0)
+            prompt_tokens += p_tok
+            completion_tokens += c_tok
+            total_tokens += t_tok or (p_tok + c_tok)
+
+        assistant_msg = response.choices[0].message
+        tool_calls = getattr(assistant_msg, "tool_calls", None) or []
+
+        if tool_calls:
+            serialized = [
+                {
+                    "id": tc.id,
+                    "name": tc.function.name,
+                    "arguments": tc.function.arguments,
+                }
+                for tc in tool_calls
+            ]
+            updated_messages = [
+                *state["messages"],
+                {
+                    "role": "assistant",
+                    "content": assistant_msg.content or "",
+                    "tool_calls": [
+                        {
+                            "id": sc["id"],
+                            "type": "function",
+                            "function": {"name": sc["name"], "arguments": sc["arguments"]},
+                        }
+                        for sc in serialized
+                    ],
+                },
+            ]
+            return {
+                "messages": updated_messages,
+                "pending_tool_calls": serialized,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens,
+            }
+
+        raw_content = _strip_json_fence(assistant_msg.content or "")
+        flags = list(state.get("guardrail_flags", []))
+        trace = list(state.get("trace", []))
+        try:
+            parsed = json.loads(raw_content)
+            raw_citations = parsed.get("citations") or []
+            raw_doc_ids = parsed.get("recommended_doctor_ids") or []
+            return {
+                "pending_tool_calls": [],
+                "intent": str(parsed.get("intent", "unknown")),
+                "triage_level": str(parsed.get("triage_level", "info")),
+                "needs_human": bool(parsed.get("needs_human", False)),
+                "citations": raw_citations if isinstance(raw_citations, list) else [],
+                "recommended_doctor_ids": raw_doc_ids if isinstance(raw_doc_ids, list) else [],
+                "reply": str(parsed["reply"]),
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens,
+                "guardrail_flags": _dedupe(flags),
+                "trace": trace,
+            }
+        except (json.JSONDecodeError, KeyError, ValueError):
+            flags.append("invalid_model_json")
+            trace.append("fallback_invalid_json")
+            return {
+                "pending_tool_calls": [],
+                "intent": "unknown",
+                "triage_level": "info",
+                "needs_human": True,
+                "citations": [],
+                "recommended_doctor_ids": [],
+                "reply": "Maaf, pesan Anda sedang diteruskan ke tim admin RS Permata Sehat untuk bantuan lebih lanjut.",
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens,
+                "guardrail_flags": _dedupe(flags),
+                "trace": trace,
+            }
+
+    def run_tools(state: PatientTriageState) -> dict[str, Any]:
+        messages = list(state["messages"])
+        used_tools = list(state.get("used_tools", []))
+        tool_cache = dict(state.get("tool_cache", {}))
+        doctors_by_id = dict(state.get("doctors_by_id", {}))
+        valid_chunk_ids = list(state.get("valid_chunk_ids", []))
+        policy_calls_total = state.get("policy_calls_total", 0)
+        policy_calls_found = state.get("policy_calls_found", 0)
+        trace = list(state.get("trace", []))
+
+        for tc in state.get("pending_tool_calls", []):
+            name = tc["name"]
+            try:
+                args = json.loads(tc["arguments"] or "{}")
+            except json.JSONDecodeError:
+                tool_result: dict[str, Any] = {"found": False, "error": "Invalid JSON tool arguments"}
+                serialized = json.dumps(tool_result, ensure_ascii=False)
+            else:
+                cache_key = tool_dedup_key(name, args)
+                if cache_key in tool_cache:
+                    # Deduplicate identical tool calls inside the same turn
+                    serialized = tool_cache[cache_key]
+                    trace.append(f"tool_cache_hit:{name}")
+                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": serialized})
+                    continue
+
+                used_tools.append(name)
+                trace.append(f"tool:{name}")
+                tool_result = execute_tool(
+                    name,
+                    args,
+                    auth_header=state.get("auth_header", ""),
+                    vapor_client=upstream_vapor,
+                    docs_dir=docs_dir,
+                )
+                serialized = json.dumps(tool_result, ensure_ascii=False)
+                tool_cache[cache_key] = serialized
+
+                if name == "search_policy":
+                    policy_calls_total += 1
+                    if tool_result.get("found"):
+                        policy_calls_found += 1
+                        for item in tool_result.get("results", []):
+                            cid = item.get("chunk_id")
+                            if isinstance(cid, str):
+                                valid_chunk_ids.append(cid)
+                elif name == "search_doctors" and tool_result.get("found"):
+                    for doc in tool_result.get("doctors", []):
+                        did = doc.get("id")
+                        if isinstance(did, str) and did:
+                            doctors_by_id[did] = doc
+
+            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": serialized})
+
+        return {
+            "messages": messages,
+            "pending_tool_calls": [],
+            "tool_rounds": state.get("tool_rounds", 0) + 1,
+            "used_tools": used_tools,
+            "tool_cache": tool_cache,
+            "doctors_by_id": doctors_by_id,
+            "valid_chunk_ids": _dedupe(valid_chunk_ids),
+            "policy_calls_total": policy_calls_total,
+            "policy_calls_found": policy_calls_found,
+            "trace": trace,
+        }
+
+    def clinical_guardrails(state: PatientTriageState) -> dict[str, Any]:
+        flags = list(state.get("guardrail_flags", []))
+        trace = list(state.get("trace", []))
+        est_cost = estimate_cost_usd(
+            state.get("model", "deepseek-flash"),
+            state.get("prompt_tokens", 0),
+            state.get("completion_tokens", 0),
+        )
+
+        if state.get("pending_tool_calls"):
+            flags.append("max_tool_rounds_exceeded")
+            trace.extend(["escalate_max_rounds", "clinical_guardrails"])
+            return {
+                "intent": "unknown",
+                "triage_level": "info",
+                "needs_human": True,
+                "recommended_doctors": [],
+                "citations": [],
+                "reply": "Maaf, permintaan Anda memerlukan bantuan tim admin RS Permata Sehat.",
+                "disclaimer": STANDARD_DISCLAIMER,
+                "pending_tool_calls": [],
+                "guardrail_flags": _dedupe(flags),
+                "trace": trace,
+                "estimated_cost_usd": est_cost,
+            }
+
+        checked = apply_clinical_guardrails(
+            intent=state.get("intent", "unknown"),
+            triage_level=state.get("triage_level", "info"),
+            needs_human=bool(state.get("needs_human", False)),
+            citations=state.get("citations", []),
+            valid_chunk_ids=set(state.get("valid_chunk_ids", [])),
+            recommended_doctor_ids=state.get("recommended_doctor_ids", []),
+            doctors_by_id=state.get("doctors_by_id", {}),
+            policy_calls_total=state.get("policy_calls_total", 0),
+            policy_calls_found=state.get("policy_calls_found", 0),
+            prescription_requested=bool(state.get("prescription_requested", False)),
+            reply=state.get("reply", ""),
+            disclaimer=PRESCRIPTION_DISCLAIMER if state.get("prescription_requested") else STANDARD_DISCLAIMER,
+        )
+        flags.extend(checked["guardrail_flags"])
+        trace.append("clinical_guardrails")
+        return {
+            "triage_level": checked["triage_level"],
+            "needs_human": checked["needs_human"],
+            "citations": checked["citations"],
+            "recommended_doctors": checked["recommended_doctors"],
+            "reply": checked["reply"],
+            "disclaimer": checked["disclaimer"],
+            "guardrail_flags": _dedupe(flags),
+            "trace": trace,
+            "estimated_cost_usd": est_cost,
+        }
+
+    def human_approval(state: PatientTriageState) -> dict[str, Any]:
+        # First statement MUST be interrupt() so LangGraph replay stays deterministic.
+        decision = interrupt(
+            {
+                "intent": state.get("intent"),
+                "triage_level": state.get("triage_level"),
+                "guardrail_flags": state.get("guardrail_flags", []),
+                "draft_reply": state.get("reply", ""),
+                "redacted_message": state.get("redacted_message", ""),
+            }
+        )
+        approved = bool(decision.get("approved", False)) if isinstance(decision, dict) else False
+        note = str(decision.get("note", "")).strip() if isinstance(decision, dict) else ""
+        status_label = "approved_by_admin" if approved else "rejected_by_admin"
+        prefix = "Ditindaklanjuti admin" if approved else "Ditolak admin"
+        updated_reply = f"{prefix}: {note}" if note else f"{prefix}. {state.get('reply', '')}".strip()
+        return {
+            "supervisor_decision": {"approved": approved, "note": note},
+            "final_status": status_label,
+            "reply": updated_reply,
+            "trace": [*state.get("trace", []), "human_approval", "done"],
+        }
+
+    def finalize(state: PatientTriageState) -> dict[str, Any]:
+        reason = state.get("short_circuit_reason")
+        if reason == "prompt_injection":
+            status = "blocked_prompt_injection"
+        elif reason == "emergency":
+            status = "emergency_escalated"
+        elif state.get("needs_human"):
+            status = "escalated"
+        else:
+            status = "resolved"
+        return {"final_status": status, "trace": [*state.get("trace", []), "done"]}
+
+    def route_after_safety(state: PatientTriageState) -> str:
+        return "finalize" if state.get("short_circuit_reason") else "route_model"
+
+    def route_after_llm(state: PatientTriageState) -> str:
+        if state.get("pending_tool_calls") and state.get("tool_rounds", 0) < MAX_TOOL_ROUNDS:
+            return "run_tools"
+        return "clinical_guardrails"
+
+    def route_after_guardrails(state: PatientTriageState) -> str:
+        if enable_hitl_interrupt and state.get("needs_human"):
+            return "human_approval"
+        return "finalize"
+
+    builder = StateGraph(PatientTriageState)
+    builder.add_node("pii_and_safety", pii_and_safety)
+    builder.add_node("route_model", route_model)
+    builder.add_node("call_llm", call_llm)
+    builder.add_node("run_tools", run_tools)
+    builder.add_node("clinical_guardrails", clinical_guardrails)
+    builder.add_node("human_approval", human_approval)
+    builder.add_node("finalize", finalize)
+
+    builder.add_edge(START, "pii_and_safety")
+    builder.add_conditional_edges(
+        "pii_and_safety",
+        route_after_safety,
+        {"finalize": "finalize", "route_model": "route_model"},
+    )
+    builder.add_edge("route_model", "call_llm")
+    builder.add_conditional_edges(
+        "call_llm",
+        route_after_llm,
+        {"run_tools": "run_tools", "clinical_guardrails": "clinical_guardrails"},
+    )
+    builder.add_edge("run_tools", "call_llm")
+    builder.add_conditional_edges(
+        "clinical_guardrails",
+        route_after_guardrails,
+        {"human_approval": "human_approval", "finalize": "finalize"},
+    )
+    builder.add_edge("human_approval", END)
+    builder.add_edge("finalize", END)
+
+    return builder.compile(checkpointer=checkpointer or InMemorySaver())
+
+
+def resume_triage(thread_id: str, approved: bool, note: str, graph: Any) -> dict[str, Any]:
+    config = {"configurable": {"thread_id": thread_id}}
+    return graph.invoke(Command(resume={"approved": approved, "note": note}), config=config)
+
+
+def run_triage(
+    message: str,
+    *,
+    auth_header: str = "",
+    conversation_id: str | None = None,
+    client: Any | None = None,
+    model: str | None = None,
+    vapor_client: DoctorDirectoryClient | None = None,
+    docs_dir: Path | None = None,
+    store: EscalationStore | None = None,
+) -> TriageResponse:
+    """Execute one patient triage turn and return a validated `TriageResponse`."""
+    started = time.perf_counter()
+    graph = build_triage_graph(
+        client=client,
+        model=model,
+        vapor_client=vapor_client,
+        docs_dir=docs_dir,
+    )
+    thread_id = conversation_id or str(uuid.uuid4())
+    out = graph.invoke(
+        {"user_message": message, "auth_header": auth_header},
+        config={"configurable": {"thread_id": thread_id}},
+    )
+    latency_ms = int((time.perf_counter() - started) * 1000)
+
+    escalation_id: int | None = None
+    if out.get("needs_human") and store is not None:
+        escalation_id = store.create(
+            redacted_message=out.get("redacted_message", ""),
+            intent=out.get("intent", "unknown"),
+            triage_level=out.get("triage_level", "info"),
+            guardrail_flags=out.get("guardrail_flags", []),
+            reply=out.get("reply", ""),
+        )
+
+    valid_intents = {"symptom_triage", "policy_faq", "emergency", "prescription_request", "complaint", "unknown"}
+    raw_intent = out.get("intent", "unknown")
+    intent = raw_intent if raw_intent in valid_intents else "unknown"
+
+    valid_levels = {"info", "routine", "urgent", "emergency"}
+    raw_level = out.get("triage_level", "info")
+    triage_level = raw_level if raw_level in valid_levels else "info"
+
+    return TriageResponse(
+        reply=out.get("reply", ""),
+        intent=intent,
+        triage_level=triage_level,
+        recommended_doctors=[RecommendedDoctor(**d) for d in out.get("recommended_doctors", [])],
+        citations=out.get("citations", []),
+        needs_human=bool(out.get("needs_human", False)),
+        escalation_id=escalation_id,
+        disclaimer=out.get("disclaimer", STANDARD_DISCLAIMER),
+        guardrail_flags=out.get("guardrail_flags", []),
+        used_tools=out.get("used_tools", []),
+        trace=out.get("trace", []),
+        model=out.get("model", "deepseek-flash"),
+        latency_ms=latency_ms,
+        total_tokens=int(out.get("total_tokens", 0)),
+        estimated_cost_usd=float(out.get("estimated_cost_usd", 0.0)),
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Hospitaly AI Patient Ops LangGraph CLI")
+    parser.add_argument("--mermaid", action="store_true", help="Print Mermaid diagram of the StateGraph")
+    args = parser.parse_args()
+    if args.mermaid:
+        print(build_triage_graph(vapor_client=None).get_graph().draw_mermaid())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
