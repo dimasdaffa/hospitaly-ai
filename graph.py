@@ -1,4 +1,4 @@
-"""LangGraph StateGraph for Hospitaly AI Patient Ops & Triage.
+"""LangGraph StateGraph for Hospitaly AI Patient Ops V2 (multi-turn + HITL booking/cancellation drafts).
 
 Reuses pure-Python guardrails, BM25 RAG, and Vapor JWT passthrough with zero LangChain wrapper bloat.
 
@@ -14,8 +14,10 @@ import os
 import re
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, TypedDict
+from zoneinfo import ZoneInfo
 
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -39,32 +41,63 @@ from store import EscalationStore
 from tools import TOOL_SCHEMAS, execute_tool, tool_dedup_key
 from vapor_client import DoctorDirectoryClient, VaporDoctorClient
 
-MAX_TOOL_ROUNDS = 3
+MAX_TOOL_ROUNDS = 4
+MAX_HISTORY_TURNS = 8
+CLINIC_TZ = ZoneInfo("Asia/Jakarta")
 
-SYSTEM_PROMPT = """Kamu adalah **Hospitaly Care Assistant** untuk RS Permata Sehat.
-Tugasmu HANYA:
-1. Membantu navigasi layanan & FAQ kebijakan klinik/BPJS/aplikasi menggunakan tool `search_policy`.
-2. Membantu mengarahkan keluhan ringan/rutin pasien ke poli/dokter yang TERSEDIA di sistem menggunakan tool `search_doctors` (dan `check_doctor_availability` bila perlu).
+_VALID_INTENTS = frozenset(
+    {
+        "symptom_triage",
+        "policy_faq",
+        "emergency",
+        "prescription_request",
+        "appointment_booking",
+        "appointment_cancellation",
+        "complaint",
+        "unknown",
+    }
+)
+
+SYSTEM_PROMPT_TEMPLATE = """Kamu adalah **Hospitaly Care Assistant** untuk RS Permata Sehat.
+Tanggal klinik saat ini (Asia/Jakarta): {today_iso} ({weekday_name}).
+
+Tugasmu:
+1. Membantu navigasi layanan & FAQ kebijakan klinik/BPJS/pembayaran/aplikasi menggunakan tool `search_policy`.
+2. Membantu mengarahkan keluhan ringan/rutin pasien ke poli/dokter yang TERSEDIA menggunakan `search_doctors` (dan `check_doctor_availability`).
+3. Membantu pasien menyiapkan **draf janji temu baru** menggunakan `prepare_booking_draft` (JANGAN pernah mengaku janji temu sudah terbuat — pasien harus tap tombol konfirmasi **Confirm & Book (Cash)** di kartu aplikasi).
+4. Membantu pasien menyiapkan **draf pembatalan janji temu** menggunakan `list_my_appointments` → `prepare_cancellation_draft` (pasien harus tap tombol konfirmasi **Confirm Cancellation** di kartu aplikasi).
 
 ATURAN WAJIB:
 - DILARANG mendiagnosis penyakit (mis. jangan bilang "Anda terkena tumor/jantung koroner").
 - DILARANG meresepkan obat atau menyebutkan dosis obat spesifik.
-- JANGAN mengarang nama dokter, UUID, harga, jadwal, atau kebijakan. Semua dokter yang dimasukkan ke `recommended_doctor_ids` WAJIB berasal persis dari output tool `search_doctors`.
-- Semua string pada `citations` WAJIB berasal persis dari `chunk_id` output tool `search_policy`.
-- Untuk pertanyaan kebijakan/BPJS/FAQ/jam operasional/upload dokumen/reschedule, WAJIB panggil `search_policy`. Jika `found: false`, set `needs_human: true`, `citations: []`, dan sampaikan informasi tidak ditemukan di dokumen kebijakan klinik.
-- Untuk keluhan gejala atau permintaan rekomendasi dokter, WAJIB panggil `search_doctors` dengan `specialty` berbahasa Inggris yang sesuai direktori (`Cardiology`, `Pediatrics`, `Dermatology`, `Neurology`, `Internal Medicine`, `General Medicine`, `ENT`).
-- Jika pasien meminta resep obat/dosis, set `intent: "prescription_request"`, tolak dengan sopan, dan tetap sarankan konsultasi dokter lewat `search_doctors` bila relevan.
+- JANGAN mengarang nama dokter, UUID, harga, jadwal, appointment_id, atau kebijakan. Semua `recommended_doctor_ids` WAJIB berasal persis dari output `search_doctors`. Semua `citations` WAJIB berasal persis dari `chunk_id` output `search_policy`.
+- Untuk pertanyaan apa pun yang menyebut RS Permata Sehat, kebijakan/BPJS/FAQ/jam operasional/upload dokumen/reschedule, atau layanan di luar medis, WAJIB panggil `search_policy` **sekali**. Jika `found: false`, set `needs_human: true`, `citations: []`, dan sampaikan informasi tidak ditemukan di dokumen kebijakan klinik.
+- Untuk keluhan gejala atau rekomendasi dokter, WAJIB panggil `search_doctors` dengan `specialty` berbahasa Inggris sesuai direktori (`Cardiology`, `Pediatrics`, `Dermatology`, `Neurology`, `Neurosurgery`, `Internal Medicine`, `General Medicine`, `ENT`, `Orthopedics`, `Ophthalmology`, `Obstetrics & Gynecology`, `Dentistry`, `Oncology`). **Begitu `search_doctors` sudah mengembalikan `found: true`, JANGAN memanggil `search_doctors` lagi dengan variasi query — langsung susun jawaban akhir (atau lanjut ke `check_doctor_availability` / `prepare_booking_draft` bila pasien ingin booking).**
+- **Alur Booking (Cash / Bayar di RS):**
+  - Jika pasien ingin booking tapi `date`, `time`, atau `reason` belum lengkap, panggil `search_doctors` / `check_doctor_availability` dulu bila perlu, tampilkan slot kosong yang tersedia, lalu tanyakan detail yang kurang dan ingatkan bahwa **pembayaran saat ini dilakukan Cash / Bayar di Kasir RS**.
+  - Jika `doctor`, `date` (YYYY-MM-DD), `time` (HH:mm), dan `reason` sudah lengkap, WAJIB panggil `prepare_booking_draft` (set `intent: "appointment_booking"`). Bila slot tidak tersedia, tawarkan slot alternatif dari hasil tool.
+- **Alur Pembatalan (Cancel):**
+  - Saat pasien meminta membatalkan janji temu, WAJIB panggil `list_my_appointments` terlebih dahulu (set `intent: "appointment_cancellation"`).
+  - Jika `status` bukan `pending` atau `approved` (mis. `completed`/`cancelled`), sampaikan bahwa janji temu tersebut tidak dapat dibatalkan dan JANGAN panggil `prepare_cancellation_draft`.
+  - Jika janji temu valid tapi `reason` pembatalan belum diberikan, tanyakan alasan pembatalan dulu.
+  - Jika janji temu valid (`pending`/`approved`) dan `reason` sudah jelas, WAJIB panggil `prepare_cancellation_draft`.
+- Jika pasien meminta resep obat/dosis, set `intent: "prescription_request"`, tolak dengan sopan, dan tetap sarankan konsultasi dokter bila relevan.
 - Balas dalam Bahasa Indonesia yang ramah, ringkas, dan jelas.
 
 FORMAT OUTPUT AKHIR (WAJIB JSON murni tanpa markdown code fence):
-{
-  "intent": "symptom_triage" | "policy_faq" | "prescription_request" | "complaint" | "unknown",
+{{
+  "intent": "symptom_triage" | "policy_faq" | "prescription_request" | "appointment_booking" | "appointment_cancellation" | "complaint" | "unknown",
   "triage_level": "info" | "routine" | "urgent" | "emergency",
   "needs_human": false,
   "recommended_doctor_ids": ["uuid-dari-search_doctors"],
   "citations": ["chunk_id-dari-search_policy"],
   "reply": "jawaban ramah dan ringkas untuk pasien"
-}"""
+}}"""
+
+
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=1000)
 
 
 class RecommendedDoctor(BaseModel):
@@ -81,6 +114,30 @@ class RecommendedDoctor(BaseModel):
     next_available_time: str | None = None
 
 
+class BookingDraft(BaseModel):
+    doctor: RecommendedDoctor
+    date: str
+    time: str
+    reason: str
+    complaints: str | None = None
+    fee: int | None = None
+    currency: str = "IDR"
+    payment_method: str = "Cash at Hospital"
+    idempotency_key: str
+
+
+class CancellationDraft(BaseModel):
+    appointment_id: str
+    reference_number: str
+    doctor_name: str
+    specialty: str = ""
+    date: str
+    time: str
+    current_status: str
+    reason: str
+    note: str | None = None
+
+
 class TriageResponse(BaseModel):
     reply: str
     intent: Literal[
@@ -88,11 +145,15 @@ class TriageResponse(BaseModel):
         "policy_faq",
         "emergency",
         "prescription_request",
+        "appointment_booking",
+        "appointment_cancellation",
         "complaint",
         "unknown",
     ] = "unknown"
     triage_level: Literal["info", "routine", "urgent", "emergency"] = "info"
     recommended_doctors: list[RecommendedDoctor] = Field(default_factory=list)
+    booking_draft: BookingDraft | None = None
+    cancellation_draft: CancellationDraft | None = None
     citations: list[str] = Field(default_factory=list)
     needs_human: bool = False
     escalation_id: int | None = None
@@ -108,6 +169,8 @@ class TriageResponse(BaseModel):
 
 class PatientTriageState(TypedDict, total=False):
     user_message: str
+    history: list[dict[str, str]]
+    redacted_history: list[dict[str, str]]
     auth_header: str
     redacted_message: str
     short_circuit_reason: str | None
@@ -121,6 +184,8 @@ class PatientTriageState(TypedDict, total=False):
     tool_cache: dict[str, str]
     doctors_by_id: dict[str, dict[str, Any]]
     valid_chunk_ids: list[str]
+    verified_booking_draft: dict[str, Any] | None
+    verified_cancellation_draft: dict[str, Any] | None
     policy_calls_total: int
     policy_calls_found: int
     prompt_tokens: int
@@ -132,6 +197,8 @@ class PatientTriageState(TypedDict, total=False):
     needs_human: bool
     recommended_doctor_ids: list[str]
     recommended_doctors: list[dict[str, Any]]
+    booking_draft: dict[str, Any] | None
+    cancellation_draft: dict[str, Any] | None
     citations: list[str]
     reply: str
     disclaimer: str
@@ -145,10 +212,31 @@ def _dedupe(items: list[str]) -> list[str]:
     return list(dict.fromkeys(items))
 
 
-def _strip_json_fence(raw: str) -> str:
+def _extract_json_text(raw: str) -> str:
     text = raw.strip()
-    match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, flags=re.DOTALL | re.IGNORECASE)
-    return match.group(1).strip() if match else text
+    if not text:
+        return ""
+    try:
+        json.loads(text)
+        return text
+    except json.JSONDecodeError:
+        pass
+    match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if 0 <= start < end:
+        return text[start : end + 1]
+    return text
+
+
+def _build_system_prompt() -> str:
+    now = datetime.now(CLINIC_TZ)
+    return SYSTEM_PROMPT_TEMPLATE.format(
+        today_iso=now.strftime("%Y-%m-%d"),
+        weekday_name=now.strftime("%A"),
+    )
 
 
 def build_client() -> OpenAI:
@@ -168,7 +256,7 @@ def build_triage_graph(
     checkpointer: Any | None = None,
     enable_hitl_interrupt: bool = False,
 ):
-    """Compile the Hospitaly patient triage StateGraph."""
+    """Compile the Hospitaly patient triage V2 StateGraph."""
     upstream_vapor = vapor_client or VaporDoctorClient()
 
     def pii_and_safety(state: PatientTriageState) -> dict[str, Any]:
@@ -176,11 +264,21 @@ def build_triage_graph(
         flags = list(pii_flags)
         trace = ["pii_redact"]
 
+        sanitized_history: list[dict[str, str]] = []
+        for turn in (state.get("history") or [])[-MAX_HISTORY_TURNS:]:
+            role = turn.get("role")
+            content = str(turn.get("content", "")).strip()
+            if role in {"user", "assistant"} and content:
+                safe_content, hist_flags = redact_pii(content)
+                flags.extend(hist_flags)
+                sanitized_history.append({"role": role, "content": safe_content})
+
         if detect_prompt_injection(redacted):
             flags.append("prompt_injection")
             trace.append("blocked_prompt_injection")
             return {
                 "redacted_message": redacted,
+                "redacted_history": sanitized_history,
                 "short_circuit_reason": "prompt_injection",
                 "prescription_requested": False,
                 "model": "blocked",
@@ -189,6 +287,8 @@ def build_triage_graph(
                 "triage_level": "info",
                 "needs_human": True,
                 "recommended_doctors": [],
+                "booking_draft": None,
+                "cancellation_draft": None,
                 "citations": [],
                 "reply": "Maaf, permintaan tidak dapat diproses dan diteruskan ke tim admin RS Permata Sehat.",
                 "disclaimer": STANDARD_DISCLAIMER,
@@ -204,6 +304,7 @@ def build_triage_graph(
             trace.append("short_circuit_emergency")
             return {
                 "redacted_message": redacted,
+                "redacted_history": sanitized_history,
                 "short_circuit_reason": "emergency",
                 "prescription_requested": False,
                 "model": "deterministic_red_flag",
@@ -212,6 +313,8 @@ def build_triage_graph(
                 "triage_level": "emergency",
                 "needs_human": True,
                 "recommended_doctors": [],
+                "booking_draft": None,
+                "cancellation_draft": None,
                 "citations": [],
                 "reply": EMERGENCY_REPLY,
                 "disclaimer": "Darurat medis: hubungi 119 atau segera ke IGD terdekat.",
@@ -229,6 +332,7 @@ def build_triage_graph(
 
         return {
             "redacted_message": redacted,
+            "redacted_history": sanitized_history,
             "short_circuit_reason": None,
             "prescription_requested": rx_req,
             "guardrail_flags": _dedupe(flags),
@@ -237,19 +341,21 @@ def build_triage_graph(
 
     def route_model(state: PatientTriageState) -> dict[str, Any]:
         chosen_model, route_tier = choose_model(state["redacted_message"], explicit_model=model)
+        messages: list[dict[str, Any]] = [{"role": "system", "content": _build_system_prompt()}]
+        messages.extend(state.get("redacted_history") or [])
+        messages.append({"role": "user", "content": state["redacted_message"]})
         return {
             "model": chosen_model,
             "route_tier": route_tier,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": state["redacted_message"]},
-            ],
+            "messages": messages,
             "pending_tool_calls": [],
             "tool_rounds": 0,
             "used_tools": [],
             "tool_cache": {},
             "doctors_by_id": {},
             "valid_chunk_ids": [],
+            "verified_booking_draft": None,
+            "verified_cancellation_draft": None,
             "policy_calls_total": 0,
             "policy_calls_found": 0,
             "prompt_tokens": 0,
@@ -260,13 +366,16 @@ def build_triage_graph(
 
     def call_llm(state: PatientTriageState) -> dict[str, Any]:
         llm = client or build_client()
-        response = llm.chat.completions.create(
-            model=state["model"],
-            messages=state["messages"],
-            tools=TOOL_SCHEMAS,
-            tool_choice="auto",
-            temperature=0,
-        )
+        allow_tools = state.get("tool_rounds", 0) < MAX_TOOL_ROUNDS
+        req_kwargs: dict[str, Any] = {
+            "model": state["model"],
+            "messages": state["messages"],
+            "temperature": 0,
+        }
+        if allow_tools:
+            req_kwargs["tools"] = TOOL_SCHEMAS
+            req_kwargs["tool_choice"] = "auto"
+        response = llm.chat.completions.create(**req_kwargs)
 
         prompt_tokens = state.get("prompt_tokens", 0)
         completion_tokens = state.get("completion_tokens", 0)
@@ -285,11 +394,7 @@ def build_triage_graph(
 
         if tool_calls:
             serialized = [
-                {
-                    "id": tc.id,
-                    "name": tc.function.name,
-                    "arguments": tc.function.arguments,
-                }
+                {"id": tc.id, "name": tc.function.name, "arguments": tc.function.arguments}
                 for tc in tool_calls
             ]
             updated_messages = [
@@ -315,7 +420,7 @@ def build_triage_graph(
                 "total_tokens": total_tokens,
             }
 
-        raw_content = _strip_json_fence(assistant_msg.content or "")
+        raw_content = _extract_json_text(assistant_msg.content or "")
         flags = list(state.get("guardrail_flags", []))
         trace = list(state.get("trace", []))
         try:
@@ -360,6 +465,8 @@ def build_triage_graph(
         tool_cache = dict(state.get("tool_cache", {}))
         doctors_by_id = dict(state.get("doctors_by_id", {}))
         valid_chunk_ids = list(state.get("valid_chunk_ids", []))
+        verified_booking_draft = state.get("verified_booking_draft")
+        verified_cancellation_draft = state.get("verified_cancellation_draft")
         policy_calls_total = state.get("policy_calls_total", 0)
         policy_calls_found = state.get("policy_calls_found", 0)
         trace = list(state.get("trace", []))
@@ -374,7 +481,6 @@ def build_triage_graph(
             else:
                 cache_key = tool_dedup_key(name, args)
                 if cache_key in tool_cache:
-                    # Deduplicate identical tool calls inside the same turn
                     serialized = tool_cache[cache_key]
                     trace.append(f"tool_cache_hit:{name}")
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": serialized})
@@ -388,9 +494,8 @@ def build_triage_graph(
                     auth_header=state.get("auth_header", ""),
                     vapor_client=upstream_vapor,
                     docs_dir=docs_dir,
+                    cached_doctors=doctors_by_id,
                 )
-                serialized = json.dumps(tool_result, ensure_ascii=False)
-                tool_cache[cache_key] = serialized
 
                 if name == "search_policy":
                     policy_calls_total += 1
@@ -405,6 +510,24 @@ def build_triage_graph(
                         did = doc.get("id")
                         if isinstance(did, str) and did:
                             doctors_by_id[did] = doc
+                    tool_result = {
+                        **tool_result,
+                        "note": (
+                            "Dokter ditemukan. Gunakan doctor_id ini langsung dan jangan panggil "
+                            "search_doctors berulang untuk spesialisasi yang sama."
+                        ),
+                    }
+                elif name == "prepare_booking_draft" and tool_result.get("ready"):
+                    draft = tool_result.get("booking_draft")
+                    if isinstance(draft, dict):
+                        verified_booking_draft = draft
+                elif name == "prepare_cancellation_draft" and tool_result.get("ready"):
+                    draft = tool_result.get("cancellation_draft")
+                    if isinstance(draft, dict):
+                        verified_cancellation_draft = draft
+
+                serialized = json.dumps(tool_result, ensure_ascii=False)
+                tool_cache[cache_key] = serialized
 
             messages.append({"role": "tool", "tool_call_id": tc["id"], "content": serialized})
 
@@ -416,6 +539,8 @@ def build_triage_graph(
             "tool_cache": tool_cache,
             "doctors_by_id": doctors_by_id,
             "valid_chunk_ids": _dedupe(valid_chunk_ids),
+            "verified_booking_draft": verified_booking_draft,
+            "verified_cancellation_draft": verified_cancellation_draft,
             "policy_calls_total": policy_calls_total,
             "policy_calls_found": policy_calls_found,
             "trace": trace,
@@ -438,6 +563,8 @@ def build_triage_graph(
                 "triage_level": "info",
                 "needs_human": True,
                 "recommended_doctors": [],
+                "booking_draft": None,
+                "cancellation_draft": None,
                 "citations": [],
                 "reply": "Maaf, permintaan Anda memerlukan bantuan tim admin RS Permata Sehat.",
                 "disclaimer": STANDARD_DISCLAIMER,
@@ -460,6 +587,8 @@ def build_triage_graph(
             prescription_requested=bool(state.get("prescription_requested", False)),
             reply=state.get("reply", ""),
             disclaimer=PRESCRIPTION_DISCLAIMER if state.get("prescription_requested") else STANDARD_DISCLAIMER,
+            verified_booking_draft=state.get("verified_booking_draft"),
+            verified_cancellation_draft=state.get("verified_cancellation_draft"),
         )
         flags.extend(checked["guardrail_flags"])
         trace.append("clinical_guardrails")
@@ -468,6 +597,8 @@ def build_triage_graph(
             "needs_human": checked["needs_human"],
             "citations": checked["citations"],
             "recommended_doctors": checked["recommended_doctors"],
+            "booking_draft": checked["booking_draft"],
+            "cancellation_draft": checked["cancellation_draft"],
             "reply": checked["reply"],
             "disclaimer": checked["disclaimer"],
             "guardrail_flags": _dedupe(flags),
@@ -476,7 +607,6 @@ def build_triage_graph(
         }
 
     def human_approval(state: PatientTriageState) -> dict[str, Any]:
-        # First statement MUST be interrupt() so LangGraph replay stays deterministic.
         decision = interrupt(
             {
                 "intent": state.get("intent"),
@@ -564,6 +694,7 @@ def resume_triage(thread_id: str, approved: bool, note: str, graph: Any) -> dict
 def run_triage(
     message: str,
     *,
+    history: list[dict[str, str]] | None = None,
     auth_header: str = "",
     conversation_id: str | None = None,
     client: Any | None = None,
@@ -582,7 +713,7 @@ def run_triage(
     )
     thread_id = conversation_id or str(uuid.uuid4())
     out = graph.invoke(
-        {"user_message": message, "auth_header": auth_header},
+        {"user_message": message, "history": history or [], "auth_header": auth_header},
         config={"configurable": {"thread_id": thread_id}},
     )
     latency_ms = int((time.perf_counter() - started) * 1000)
@@ -597,19 +728,22 @@ def run_triage(
             reply=out.get("reply", ""),
         )
 
-    valid_intents = {"symptom_triage", "policy_faq", "emergency", "prescription_request", "complaint", "unknown"}
     raw_intent = out.get("intent", "unknown")
-    intent = raw_intent if raw_intent in valid_intents else "unknown"
+    intent = raw_intent if raw_intent in _VALID_INTENTS else "unknown"
 
-    valid_levels = {"info", "routine", "urgent", "emergency"}
     raw_level = out.get("triage_level", "info")
-    triage_level = raw_level if raw_level in valid_levels else "info"
+    triage_level = raw_level if raw_level in {"info", "routine", "urgent", "emergency"} else "info"
+
+    raw_booking = out.get("booking_draft")
+    raw_cancel = out.get("cancellation_draft")
 
     return TriageResponse(
         reply=out.get("reply", ""),
         intent=intent,
         triage_level=triage_level,
         recommended_doctors=[RecommendedDoctor(**d) for d in out.get("recommended_doctors", [])],
+        booking_draft=BookingDraft(**raw_booking) if isinstance(raw_booking, dict) else None,
+        cancellation_draft=CancellationDraft(**raw_cancel) if isinstance(raw_cancel, dict) else None,
         citations=out.get("citations", []),
         needs_human=bool(out.get("needs_human", False)),
         escalation_id=escalation_id,

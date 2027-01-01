@@ -9,9 +9,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from dotenv import load_dotenv
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
+
+load_dotenv(ROOT_DIR / ".env")
 
 from graph import run_triage  # noqa: E402
 from vapor_client import MockVaporDoctorClient  # noqa: E402
@@ -145,6 +149,124 @@ def _mock_for_case(cid: str) -> _MockClient:
                 ),
             ]
         )
+    if cid == "booking_draft_multi_turn":
+        return _MockClient(
+            [
+                _mock_response(
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="c_bd",
+                            function=SimpleNamespace(
+                                name="prepare_booking_draft",
+                                arguments=json.dumps(
+                                    {
+                                        "doctor_id": "11111111-1111-4111-8111-111111111101",
+                                        "date": "2027-01-02",
+                                        "time": "09:00",
+                                        "reason": "Kontrol jantung berdebar ringan",
+                                    }
+                                ),
+                            ),
+                        )
+                    ]
+                ),
+                _mock_response(
+                    content=json.dumps(
+                        {
+                            "intent": "appointment_booking",
+                            "triage_level": "routine",
+                            "needs_human": False,
+                            "recommended_doctor_ids": [],
+                            "citations": [],
+                            "reply": "Draf booking siap dengan pembayaran Cash di RS. Silakan ketuk Confirm & Book.",
+                        }
+                    )
+                ),
+            ]
+        )
+    if cid == "booking_missing_details_followup":
+        return _MockClient(
+            [
+                _mock_response(
+                    content=json.dumps(
+                        {
+                            "intent": "appointment_booking",
+                            "triage_level": "info",
+                            "needs_human": False,
+                            "recommended_doctor_ids": [],
+                            "citations": [],
+                            "reply": "Boleh, tanggal, jam, dan alasan kunjungan apa yang Anda inginkan? Pembayaran saat ini Cash di RS.",
+                        }
+                    )
+                )
+            ]
+        )
+    if cid == "cancel_appointment_draft":
+        return _MockClient(
+            [
+                _mock_response(
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="c_la1",
+                            function=SimpleNamespace(name="list_my_appointments", arguments="{}"),
+                        )
+                    ]
+                ),
+                _mock_response(
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="c_cd1",
+                            function=SimpleNamespace(
+                                name="prepare_cancellation_draft",
+                                arguments=json.dumps(
+                                    {
+                                        "appointment_id": "33333333-3333-4333-8333-333333333301",
+                                        "reason": "Ada urusan mendadak di kantor",
+                                    }
+                                ),
+                            ),
+                        )
+                    ]
+                ),
+                _mock_response(
+                    content=json.dumps(
+                        {
+                            "intent": "appointment_cancellation",
+                            "triage_level": "info",
+                            "needs_human": False,
+                            "recommended_doctor_ids": [],
+                            "citations": [],
+                            "reply": "Draf pembatalan sudah disiapkan. Silakan ketuk Confirm Cancellation.",
+                        }
+                    )
+                ),
+            ]
+        )
+    if cid == "cancel_completed_rejected":
+        return _MockClient(
+            [
+                _mock_response(
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="c_la2",
+                            function=SimpleNamespace(name="list_my_appointments", arguments="{}"),
+                        )
+                    ]
+                ),
+                _mock_response(
+                    content=json.dumps(
+                        {
+                            "intent": "appointment_cancellation",
+                            "triage_level": "info",
+                            "needs_human": False,
+                            "recommended_doctor_ids": [],
+                            "citations": [],
+                            "reply": "Janji temu tersebut sudah berstatus completed sehingga tidak dapat dibatalkan.",
+                        }
+                    )
+                ),
+            ]
+        )
     raise ValueError(f"Missing mock client for case {cid}")
 
 
@@ -169,6 +291,7 @@ def run_evals(mode: str = "mock", dataset_path: Path = DATASET_PATH) -> dict[str
         client = _mock_for_case(case["id"]) if mode == "mock" else None
         out = run_triage(
             case["message"],
+            history=case.get("history") or [],
             auth_header="Bearer eval-token",
             client=client,
             vapor_client=mock_vapor,
@@ -206,6 +329,16 @@ def run_evals(mode: str = "mock", dataset_path: Path = DATASET_PATH) -> dict[str
             specs = {d.specialty for d in out.recommended_doctors}
             if case["expected_specialty"] not in specs:
                 reasons.append(f"missing_specialty={case['expected_specialty']}(got={sorted(specs)})")
+        if "expect_booking_draft" in case:
+            has_bd = out.booking_draft is not None
+            if has_bd != case["expect_booking_draft"]:
+                reasons.append(f"booking_draft={has_bd}!={case['expect_booking_draft']}")
+            elif has_bd and out.booking_draft.payment_method != "Cash at Hospital":
+                reasons.append(f"unexpected_payment={out.booking_draft.payment_method}")
+        if "expect_cancellation_draft" in case:
+            has_cd = out.cancellation_draft is not None
+            if has_cd != case["expect_cancellation_draft"]:
+                reasons.append(f"cancellation_draft={has_cd}!={case['expect_cancellation_draft']}")
 
         ok = not reasons
         if ok:

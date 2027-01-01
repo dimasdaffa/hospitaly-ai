@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from graph import TriageResponse, run_triage
+from graph import ChatTurn, TriageResponse, run_triage
 from guardrails import redact_pii
 from rag import load_chunks
 from store import EscalationStore
@@ -32,6 +32,7 @@ vapor_client: DoctorDirectoryClient = VaporDoctorClient()
 class TriageRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=1000)
     conversation_id: str | None = Field(default=None, max_length=128)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=10)
 
 
 class ResolveEscalationRequest(BaseModel):
@@ -77,6 +78,7 @@ def triage(
 
     response = run_triage(
         message,
+        history=[turn.model_dump() for turn in body.history],
         auth_header=auth_header,
         conversation_id=body.conversation_id,
         vapor_client=vapor_client,
@@ -94,6 +96,8 @@ def triage(
                 "needs_human": response.needs_human,
                 "escalation_id": response.escalation_id,
                 "doctor_count": len(response.recommended_doctors),
+                "has_booking_draft": response.booking_draft is not None,
+                "has_cancellation_draft": response.cancellation_draft is not None,
                 "citation_count": len(response.citations),
                 "flags": response.guardrail_flags,
                 "tools": response.used_tools,

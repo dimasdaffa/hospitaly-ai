@@ -163,6 +163,8 @@ def apply_clinical_guardrails(
     prescription_requested: bool,
     reply: str,
     disclaimer: str | None = None,
+    verified_booking_draft: dict[str, Any] | None = None,
+    verified_cancellation_draft: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Enforce non-negotiable clinical, citation, and doctor-grounding rules in Python code."""
     flags: list[str] = []
@@ -170,6 +172,8 @@ def apply_clinical_guardrails(
     final_triage = triage_level if triage_level in {"info", "routine", "urgent", "emergency"} else "info"
     final_disclaimer = (disclaimer or STANDARD_DISCLAIMER).strip()
     final_reply = reply.strip()
+    final_booking_draft = verified_booking_draft
+    final_cancellation_draft = verified_cancellation_draft
 
     # 1. Strip any citation chunk_id not genuinely returned by search_policy
     filtered_citations = list(
@@ -196,11 +200,13 @@ def apply_clinical_guardrails(
         escalate = True
         flags.append("policy_not_found")
 
-    # 4. Emergency rule: clear routine doctor cards and escalate immediately
+    # 4. Emergency rule: clear routine doctor cards & write drafts and escalate immediately
     if intent == "emergency" or final_triage == "emergency":
         escalate = True
         final_triage = "emergency"
         hydrated_doctors = []
+        final_booking_draft = None
+        final_cancellation_draft = None
         flags.append("emergency_red_flag")
 
     # 5. Prescription refusal guardrail
@@ -220,6 +226,8 @@ def apply_clinical_guardrails(
         "needs_human": escalate,
         "citations": filtered_citations,
         "recommended_doctors": hydrated_doctors[:3],
+        "booking_draft": final_booking_draft,
+        "cancellation_draft": final_cancellation_draft,
         "reply": final_reply,
         "disclaimer": final_disclaimer,
         "guardrail_flags": list(dict.fromkeys(flags)),

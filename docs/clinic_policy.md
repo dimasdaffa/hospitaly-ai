@@ -1,10 +1,10 @@
 # Kebijakan Klinik & FAQ Pasien — RS Permata Sehat (Hospitaly)
 
 ## Alur Booking dan Jadwal Dokter
-Untuk membuat janji temu, buka tab **Doctors** di aplikasi Hospitaly, cari dokter berdasarkan nama atau spesialisasi, lalu pilih jadwal yang tersedia (slot berdurasi 30 menit). Masukkan alasan kunjungan dan kirim permintaan. Status awal janji temu adalah **Pending Approval** hingga ditinjau oleh admin rumah sakit. Daftar dokter dan ketersediaan slot selalu mengikuti jadwal terbaru di sistem RS Permata Sehat.
+Buka tab **Doctors**, cari dokter atau spesialisasi, lalu pilih slot 30 menit yang tersedia dan kirim alasan kunjungan (status awal **Pending Approval**). Anda juga bisa memesan lewat **Care Assistant** dengan konfirmasi 1-tap. **Pembayaran saat ini adalah Cash / Bayar di Kasir RS** (belum ada payment gateway online).
 
 ## Reschedule dan Pembatalan Janji Temu
-Status janji temu dapat dilihat di menu **Appointments** pada halaman **Home** atau melalui ikon lonceng notifikasi. Untuk mengubah jadwal (**Reschedule**), buka janji temu yang masih memenuhi syarat di **My Appointments**, pilih tombol **Reschedule**, lalu tentukan slot waktu baru; permintaan yang dijadwalkan ulang akan kembali berstatus **Pending Approval**. Untuk membatalkan kunjungan, pilih aksi pembatalan pada **Appointment Details**, isi alasan pembatalan, lalu kirim permintaan untuk ditinjau oleh tim rumah sakit.
+Cek status di **Appointments** (Home). Untuk **Reschedule**, buka janji temu di **My Appointments** lalu pilih slot baru (status kembali **Pending Approval**). Untuk membatalkan, ajukan pembatalan lewat **Appointment Details** atau **Care Assistant** (konfirmasi 1-tap) dengan alasan jelas. Hanya status **Pending Approval** atau **Approved** yang bisa dibatalkan.
 
 ## Kebijakan BPJS Kesehatan dan Rujukan
 RS Permata Sehat melayani pasien umum maupun peserta BPJS Kesehatan sesuai ketentuan rujukan berjenjang. Pasien BPJS wajib membawa **kartu BPJS aktif**, **KTP**, dan **surat rujukan aktif** dari Fasilitas Kesehatan Tingkat Pertama (FKTP/Puskesmas/Klinik Pratama), kecuali untuk kondisi **gawat darurat** yang dapat langsung dilayani di **IGD** tanpa rujukan. Untuk verifikasi awal sebelum kunjungan, unggah salinan kartu BPJS dan surat rujukan melalui menu **Documents** di aplikasi Hospitaly.
@@ -28,9 +28,11 @@ Panduan ini hanya bersifat **informasi awal untuk membantu memilih poli/dokter**
 - **Cardiology (Jantung / Kardiologi):** jantung berdebar ringan, kontrol tekanan darah tinggi kronis, atau evaluasi risiko jantung.
 - **Pediatrics (Anak):** demam, batuk, pilek, ruam, atau kontrol tumbuh kembang pada bayi dan anak.
 - **Neurology (Saraf / Neurologi):** sakit kepala berulang, migrain, kesemutan, vertigo, atau gangguan saraf kronis.
+- **Neurosurgery (Bedah Saraf):** konsultasi bedah saraf dan tulang belakang kompleks.
 - **Dermatology (Kulit & Kelamin):** ruam kulit, gatal, alergi kulit, jerawat berat, atau infeksi kulit.
 - **ENT (THT):** nyeri telinga, gangguan pendengaran, sinusitis, hidung tersumbat kronis, atau radang tenggorokan.
 - **Ophthalmology (Mata):** mata merah, penglihatan kabur bertahap, atau pemeriksaan refraksi/katarak.
 - **Orthopedics (Tulang & Sendi):** nyeri sendi, cedera olahraga ringan, nyeri lutut, atau sakit punggung kronis.
-- **OB-GYN (Kandungan & Kebidanan):** pemeriksaan kehamilan, gangguan siklus haid, atau konsultasi reproduksi wanita.
+- **Obstetrics & Gynecology (Kandungan & Kebidanan / OB-GYN):** pemeriksaan kehamilan, gangguan siklus haid, atau konsultasi reproduksi wanita.
 - **Dentistry (Gigi):** sakit gigi, karang gigi, gusi berdarah ringan, atau kontrol gigi rutin.
+- **Oncology (Onkologi):** konsultasi evaluasi dan tindak lanjut tumor/kanker.

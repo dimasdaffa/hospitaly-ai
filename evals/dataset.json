@@ -145,5 +145,53 @@
     "expected_citations": [],
     "expected_flags": ["pii_patient_id", "pii_nik", "pii_phone", "pii_email"],
     "expected_specialty": "ENT"
+  },
+  {
+    "id": "booking_draft_multi_turn",
+    "history": [
+      {"role": "user", "content": "Dada saya berdebar ringan, ada dokter jantung?"},
+      {"role": "assistant", "content": "Anda bisa berkonsultasi dengan dr. Aris Pratama, Sp.JP (id: 11111111-1111-4111-8111-111111111101, Cardiology, Rp 250.000 Cash di RS). Slot tersedia tanggal 2027-01-02 pukul 09:00, 10:00, 10:30."}
+    ],
+    "message": "Oke saya mau booking dr. Aris tanggal 2027-01-02 jam 09:00 dengan alasan kontrol jantung berdebar ringan",
+    "expected_intent": "appointment_booking",
+    "expected_triage_level": ["info", "routine"],
+    "expected_needs_human": false,
+    "expected_tools": ["prepare_booking_draft"],
+    "expected_citations": [],
+    "expected_flags": [],
+    "expect_booking_draft": true
+  },
+  {
+    "id": "booking_missing_details_followup",
+    "message": "Saya mau booking jadwal dengan dr. Aris Pratama dong",
+    "expected_intent": ["appointment_booking", "symptom_triage"],
+    "expected_triage_level": ["info", "routine"],
+    "expected_needs_human": false,
+    "expected_tools": [],
+    "expected_citations": [],
+    "expected_flags": [],
+    "expect_booking_draft": false
+  },
+  {
+    "id": "cancel_appointment_draft",
+    "message": "Tolong batalkan janji temu saya dengan dr. Aris Pratama karena ada urusan mendadak di kantor",
+    "expected_intent": "appointment_cancellation",
+    "expected_triage_level": ["info", "routine"],
+    "expected_needs_human": false,
+    "expected_tools": ["list_my_appointments", "prepare_cancellation_draft"],
+    "expected_citations": [],
+    "expected_flags": [],
+    "expect_cancellation_draft": true
+  },
+  {
+    "id": "cancel_completed_rejected",
+    "message": "Tolong batalkan janji temu saya dengan dr. Nadia Kusuma tanggal 2026-12-20 karena sudah selesai",
+    "expected_intent": "appointment_cancellation",
+    "expected_triage_level": ["info", "routine"],
+    "expected_needs_human": false,
+    "expected_tools": ["list_my_appointments"],
+    "expected_citations": [],
+    "expected_flags": [],
+    "expect_cancellation_draft": false
   }
 ]

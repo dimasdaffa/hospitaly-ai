@@ -1,4 +1,4 @@
-"""Read-only HTTP client for Swift Vapor doctor directory & availability APIs (JWT passthrough)."""
+"""Read-only HTTP client for Swift Vapor doctor, availability, and appointment APIs (JWT passthrough)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import os
 from typing import Any, Protocol
 
 import httpx
+
+CANCELLABLE_STATUSES = frozenset({"pending", "approved"})
 
 
 def _normalize_doctor(raw: dict[str, Any]) -> dict[str, Any]:
@@ -26,6 +28,23 @@ def _normalize_doctor(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _normalize_appointment(raw: dict[str, Any]) -> dict[str, Any]:
+    doctor = raw.get("doctor") if isinstance(raw.get("doctor"), dict) else {}
+    status = str(raw.get("status", ""))
+    return {
+        "id": str(raw.get("id", "")),
+        "reference_number": str(raw.get("referenceNumber") or f"REF-{raw.get('id', '')}"),
+        "doctor_id": str(raw.get("doctorId") or doctor.get("id") or ""),
+        "doctor_name": str(doctor.get("name") or "Doctor"),
+        "specialty": str(doctor.get("specialty") or ""),
+        "date": str(raw.get("date", "")),
+        "time": str(raw.get("time", "")),
+        "reason": str(raw.get("reason", "")),
+        "status": status,
+        "can_cancel": status in CANCELLABLE_STATUSES,
+    }
+
+
 class DoctorDirectoryClient(Protocol):
     def search_doctors(
         self,
@@ -37,6 +56,8 @@ class DoctorDirectoryClient(Protocol):
         limit: int = 5,
     ) -> dict[str, Any]: ...
 
+    def get_doctor(self, auth_header: str, *, doctor_id: str) -> dict[str, Any] | None: ...
+
     def get_doctor_availability(
         self,
         auth_header: str,
@@ -44,6 +65,13 @@ class DoctorDirectoryClient(Protocol):
         doctor_id: str,
         from_date: str,
         to_date: str,
+    ) -> dict[str, Any]: ...
+
+    def list_appointments(
+        self,
+        auth_header: str,
+        *,
+        status: str | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -96,6 +124,21 @@ class VaporDoctorClient:
             "doctors": doctors,
         }
 
+    def get_doctor(self, auth_header: str, *, doctor_id: str) -> dict[str, Any] | None:
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.get(
+                    f"{self.base_url}/api/doctors/{doctor_id}",
+                    headers={"Authorization": auth_header},
+                )
+            if resp.status_code in {401, 404}:
+                return None
+            resp.raise_for_status()
+            payload = resp.json()
+        except httpx.HTTPError:
+            return None
+        return _normalize_doctor(payload) if isinstance(payload, dict) else None
+
     def get_doctor_availability(
         self,
         auth_header: str,
@@ -124,8 +167,34 @@ class VaporDoctorClient:
         return {
             "found": bool(available),
             "doctor_id": doctor_id,
-            "slots": available[:10],
+            "slots": available[:12],
         }
+
+    def list_appointments(
+        self,
+        auth_header: str,
+        *,
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if status:
+            params["status"] = status
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.get(
+                    f"{self.base_url}/api/appointments",
+                    params=params,
+                    headers={"Authorization": auth_header},
+                )
+            if resp.status_code == 401:
+                return {"found": False, "error": "Unauthorized: invalid or expired patient token.", "appointments": []}
+            resp.raise_for_status()
+            raw_items = resp.json()
+        except httpx.HTTPError as exc:
+            return {"found": False, "error": f"Failed to fetch appointments: {exc}", "appointments": []}
+
+        items = [_normalize_appointment(item) for item in raw_items if isinstance(item, dict)]
+        return {"found": bool(items), "total": len(items), "appointments": items[:10]}
 
 
 _DEMO_DOCTORS: list[dict[str, Any]] = [
@@ -159,7 +228,7 @@ _DEMO_DOCTORS: list[dict[str, Any]] = [
         "rating": 4.9,
         "experience": 8,
         "avatarURL": None,
-        "practice": {"fee": 190000, "currency": "IDR"},
+        "practice": {"fee": 195000, "currency": "IDR"},
         "nextAvailable": {"date": "2027-01-03", "time": "13:00"},
     },
     {
@@ -208,12 +277,40 @@ _DEMO_DOCTORS: list[dict[str, Any]] = [
     },
 ]
 
+_DEMO_APPOINTMENTS: list[dict[str, Any]] = [
+    {
+        "id": "33333333-3333-4333-8333-333333333301",
+        "referenceNumber": "REF-33333333-3333-4333-8333-333333333301",
+        "doctorId": "11111111-1111-4111-8111-111111111101",
+        "doctor": {"id": "11111111-1111-4111-8111-111111111101", "name": "dr. Aris Pratama, Sp.JP", "specialty": "Cardiology"},
+        "date": "2027-01-05",
+        "time": "10:00",
+        "reason": "Kontrol jantung rutin",
+        "status": "approved",
+    },
+    {
+        "id": "33333333-3333-4333-8333-333333333302",
+        "referenceNumber": "REF-33333333-3333-4333-8333-333333333302",
+        "doctorId": "11111111-1111-4111-8111-111111111102",
+        "doctor": {"id": "11111111-1111-4111-8111-111111111102", "name": "dr. Nadia Kusuma, Sp.A", "specialty": "Pediatrics"},
+        "date": "2026-12-20",
+        "time": "09:00",
+        "reason": "Pemeriksaan demam anak",
+        "status": "completed",
+    },
+]
+
 
 class MockVaporDoctorClient:
-    """In-memory RS Permata Sehat doctor directory used by offline unit tests and golden evals."""
+    """In-memory RS Permata Sehat directory and appointments for offline tests and golden evals."""
 
-    def __init__(self, doctors: list[dict[str, Any]] | None = None) -> None:
+    def __init__(
+        self,
+        doctors: list[dict[str, Any]] | None = None,
+        appointments: list[dict[str, Any]] | None = None,
+    ) -> None:
         self._doctors = doctors if doctors is not None else _DEMO_DOCTORS
+        self._appointments = appointments if appointments is not None else _DEMO_APPOINTMENTS
 
     def search_doctors(
         self,
@@ -245,6 +342,12 @@ class MockVaporDoctorClient:
             "doctors": matched[:limit],
         }
 
+    def get_doctor(self, auth_header: str, *, doctor_id: str) -> dict[str, Any] | None:
+        for raw in self._doctors:
+            if raw["id"] == doctor_id:
+                return _normalize_doctor(raw)
+        return None
+
     def get_doctor_availability(
         self,
         auth_header: str,
@@ -256,10 +359,26 @@ class MockVaporDoctorClient:
         for raw in self._doctors:
             if raw["id"] == doctor_id:
                 na = raw.get("nextAvailable")
-                slots = (
-                    [{"date": na["date"], "time": na["time"], "endTime": "09:30", "available": True}]
-                    if na
-                    else []
-                )
-                return {"found": bool(slots), "doctor_id": doctor_id, "slots": slots}
+                if not na:
+                    return {"found": False, "doctor_id": doctor_id, "slots": []}
+                # Return a few realistic 30-min slots on the requested date for draft validation tests.
+                slot_date = from_date if from_date == to_date else na["date"]
+                base_time = na["time"]
+                slots = [
+                    {"date": slot_date, "time": base_time, "endTime": "09:30", "available": True},
+                    {"date": slot_date, "time": "10:00", "endTime": "10:30", "available": True},
+                    {"date": slot_date, "time": "10:30", "endTime": "11:00", "available": True},
+                ]
+                return {"found": True, "doctor_id": doctor_id, "slots": slots}
         return {"found": False, "error": "Doctor not found.", "slots": []}
+
+    def list_appointments(
+        self,
+        auth_header: str,
+        *,
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        items = [_normalize_appointment(raw) for raw in self._appointments]
+        if status:
+            items = [i for i in items if i["status"] == status]
+        return {"found": bool(items), "total": len(items), "appointments": items}

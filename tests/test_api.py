@@ -168,3 +168,120 @@ def test_langgraph_hitl_interrupt_and_resume() -> None:
     resumed = resume_triage("hitl-1", approved=True, note="Tim CS akan menghubungi hari ini.", graph=g)
     assert resumed["final_status"] == "approved_by_admin"
     assert "Ditindaklanjuti admin" in resumed["reply"]
+
+
+def test_booking_draft_cash_validation_and_history_pii_redaction(tmp_path: Path, monkeypatch) -> None:
+    store = EscalationStore(tmp_path / "esc.db")
+    monkeypatch.setattr(api_main, "escalation_store", store)
+    monkeypatch.setattr(api_main, "vapor_client", MockVaporDoctorClient())
+    seen_messages: list[dict[str, Any]] = []
+
+    class _CapturingLLM:
+        def __init__(self, responses: list[Any]) -> None:
+            self._responses = list(responses)
+            self.chat = SimpleNamespace(completions=self)
+
+        def create(self, **kwargs: Any) -> Any:
+            seen_messages.extend(kwargs["messages"])
+            return self._responses.pop(0)
+
+    stub = _CapturingLLM(
+        [
+            _mock_response(
+                tool_calls=[
+                    SimpleNamespace(
+                        id="b1",
+                        function=SimpleNamespace(
+                            name="prepare_booking_draft",
+                            arguments=json.dumps(
+                                {
+                                    "doctor_id": "11111111-1111-4111-8111-111111111101",
+                                    "date": "2027-01-02",
+                                    "time": "09:00",
+                                    "reason": "Dada berdebar ringan",
+                                }
+                            ),
+                        ),
+                    )
+                ]
+            ),
+            _mock_response(
+                content=json.dumps(
+                    {
+                        "intent": "appointment_booking",
+                        "triage_level": "routine",
+                        "needs_human": False,
+                        "recommended_doctor_ids": [],
+                        "citations": [],
+                        "reply": "Draf janji temu siap. Silakan ketuk Confirm & Book (Cash).",
+                    }
+                )
+            ),
+        ]
+    )
+    monkeypatch.setattr("graph.build_client", lambda: stub)
+
+    client = TestClient(api_main.app)
+    resp = client.post(
+        "/api/ai/triage",
+        headers={"Authorization": "Bearer test-patient-jwt"},
+        json={
+            "message": "Oke jadwal 2027-01-02 jam 09:00, alasan dada berdebar ringan",
+            "history": [
+                {"role": "user", "content": "Email saya budi@example.com mau dr. Aris"},
+                {"role": "assistant", "content": "Dr. Aris Pratama (Cardiology) tersedia 2027-01-02 jam 09:00."},
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["intent"] == "appointment_booking"
+    assert data["booking_draft"] is not None
+    assert data["booking_draft"]["payment_method"] == "Cash at Hospital"
+    assert data["booking_draft"]["doctor"]["name"] == "dr. Aris Pratama, Sp.JP"
+    assert data["booking_draft"]["idempotency_key"]
+    assert "pii_email" in data["guardrail_flags"]
+    assert all("budi@example.com" not in str(m.get("content", "")) for m in seen_messages)
+
+
+def test_booking_draft_rejects_unavailable_slot_and_cancellation_checks_status() -> None:
+    from tools import execute_tool
+
+    mock_vapor = MockVaporDoctorClient()
+    bad_slot = execute_tool(
+        "prepare_booking_draft",
+        {
+            "doctor_id": "11111111-1111-4111-8111-111111111101",
+            "date": "2027-01-02",
+            "time": "23:30",
+            "reason": "Kontrol",
+        },
+        auth_header="Bearer x",
+        vapor_client=mock_vapor,
+    )
+    assert bad_slot["ready"] is False
+    assert "available_slots" in bad_slot
+
+    good_cancel = execute_tool(
+        "prepare_cancellation_draft",
+        {
+            "appointment_id": "33333333-3333-4333-8333-333333333301",
+            "reason": "Ada urusan mendadak",
+        },
+        auth_header="Bearer x",
+        vapor_client=mock_vapor,
+    )
+    assert good_cancel["ready"] is True
+    assert good_cancel["cancellation_draft"]["current_status"] == "approved"
+
+    bad_cancel = execute_tool(
+        "prepare_cancellation_draft",
+        {
+            "appointment_id": "33333333-3333-4333-8333-333333333302",
+            "reason": "Sudah tidak perlu",
+        },
+        auth_header="Bearer x",
+        vapor_client=mock_vapor,
+    )
+    assert bad_cancel["ready"] is False
+    assert "completed" in bad_cancel["error"]
