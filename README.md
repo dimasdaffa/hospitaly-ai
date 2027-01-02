@@ -12,6 +12,7 @@ Backend **AI Patient Ops, Triage & Agentic Booking** service for **Hospitaly (RS
   - `list_my_appointments` + `prepare_cancellation_draft` verifies appointment ownership and cancellable status (`pending`/`approved`) and returns a verified `cancellation_draft` for 1-tap confirmation in iOS.
   - Zero silent LLM writes; emergency red-flags clear all doctor cards and drafts.
 - **Prescription & Diagnosis Guardrails:** forbids medical diagnoses and medication prescriptions/dosages.
+- **Multi-Turn JSON Recovery:** reminds the model of strict JSON output when `history` is non-empty, applies zero-latency deterministic plain-text salvage for valid prose replies after tool calls, and runs a bounded 1-shot tool-free JSON retry for intermittent empty/malformed model outputs (still escalating conservatively if recovery fails).
 - **Tool-Call Deduplication & FinOps Tracking:** per-turn tool cache plus token usage and estimated cost tracking for Aria DeepSeek (`deepseek-flash`).
 
 ## Endpoints
@@ -29,9 +30,9 @@ uv run uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 
 ## Tests & Golden Evals
 ```bash
-uv run pytest -v
-uv run python evals/run_evals.py --mode mock
-uv run python evals/run_evals.py --mode live
+uv run pytest -v                                 # 15 offline unit & API tests
+uv run python evals/run_evals.py --mode mock     # 18-case deterministic evals
+uv run python evals/run_evals.py --mode live     # 18-case live Aria DeepSeek evals
 uv run python graph.py --mermaid
 ```
 
