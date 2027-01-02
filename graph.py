@@ -65,7 +65,7 @@ Tugasmu:
 1. Membantu navigasi layanan & FAQ kebijakan klinik/BPJS/pembayaran/aplikasi menggunakan tool `search_policy`.
 2. Membantu mengarahkan keluhan ringan/rutin pasien ke poli/dokter yang TERSEDIA menggunakan `search_doctors` (dan `check_doctor_availability`).
 3. Membantu pasien menyiapkan **draf janji temu baru** menggunakan `prepare_booking_draft` (JANGAN pernah mengaku janji temu sudah terbuat — pasien harus tap tombol konfirmasi **Confirm & Book (Cash)** di kartu aplikasi).
-4. Membantu pasien menyiapkan **draf pembatalan janji temu** menggunakan `list_my_appointments` → `prepare_cancellation_draft` (pasien harus tap tombol konfirmasi **Confirm Cancellation** di kartu aplikasi).
+4. Membantu pasien melihat daftar janji temunya (`list_my_appointments`) atau menyiapkan **draf pembatalan janji temu** menggunakan `list_my_appointments` → `prepare_cancellation_draft` (pasien harus tap tombol konfirmasi **Confirm Cancellation** di kartu aplikasi).
 
 ATURAN WAJIB:
 - DILARANG mendiagnosis penyakit (mis. jangan bilang "Anda terkena tumor/jantung koroner").
@@ -231,6 +231,86 @@ def _extract_json_text(raw: str) -> str:
     return text
 
 
+def _parse_model_json(raw: str) -> dict[str, Any] | None:
+    """Parse model JSON and validate it contains a non-empty reply string."""
+    extracted = _extract_json_text(raw)
+    if not extracted:
+        return None
+    try:
+        parsed = json.loads(extracted)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    reply = str(parsed.get("reply") or "").strip()
+    if not reply:
+        return None
+    raw_citations = parsed.get("citations") or []
+    raw_doc_ids = parsed.get("recommended_doctor_ids") or []
+    return {
+        "intent": str(parsed.get("intent", "unknown")),
+        "triage_level": str(parsed.get("triage_level", "info")),
+        "needs_human": bool(parsed.get("needs_human", False)),
+        "citations": raw_citations if isinstance(raw_citations, list) else [],
+        "recommended_doctor_ids": raw_doc_ids if isinstance(raw_doc_ids, list) else [],
+        "reply": reply,
+    }
+
+
+def _add_usage(
+    response: Any, prompt_tokens: int, completion_tokens: int, total_tokens: int
+) -> tuple[int, int, int]:
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return prompt_tokens, completion_tokens, total_tokens
+    p_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+    c_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+    t_tok = int(getattr(usage, "total_tokens", 0) or 0)
+    return prompt_tokens + p_tok, completion_tokens + c_tok, total_tokens + (t_tok or (p_tok + c_tok))
+
+
+def _salvage_plain_text(raw: str, state: PatientTriageState) -> dict[str, Any] | None:
+    """Recover a valid natural-language reply when an LLM drops JSON formatting in multi-turn chat."""
+    # ponytail: zero-latency deterministic salvage avoids a second repair LLM call;
+    # genuinely truncated/corrupted JSON still escalates with invalid_model_json.
+    text = raw.strip()
+    if len(text) < 8 or text.startswith("{") or text.startswith("[{"):
+        return None
+
+    used_tools = set(state.get("used_tools", []))
+    if state.get("verified_cancellation_draft") or "list_my_appointments" in used_tools:
+        intent, triage_level = "appointment_cancellation", "info"
+    elif state.get("verified_booking_draft") or "prepare_booking_draft" in used_tools:
+        intent, triage_level = "appointment_booking", "routine"
+    elif state.get("prescription_requested"):
+        intent, triage_level = "prescription_request", "routine"
+    elif "search_doctors" in used_tools:
+        intent, triage_level = "symptom_triage", "routine"
+    elif "search_policy" in used_tools:
+        intent, triage_level = "policy_faq", "info"
+    else:
+        intent, triage_level = "unknown", "info"
+
+    doctor_ids = (
+        list(state.get("doctors_by_id", {}).keys())[:3]
+        if intent in {"symptom_triage", "appointment_booking"} and not state.get("verified_booking_draft")
+        else []
+    )
+    citations = (
+        list(state.get("valid_chunk_ids", []))
+        if state.get("policy_calls_found", 0) > 0
+        else []
+    )
+    return {
+        "intent": intent,
+        "triage_level": triage_level,
+        "needs_human": False,
+        "recommended_doctor_ids": doctor_ids,
+        "citations": citations,
+        "reply": text,
+    }
+
+
 def _build_system_prompt() -> str:
     now = datetime.now(CLINIC_TZ)
     return SYSTEM_PROMPT_TEMPLATE.format(
@@ -342,7 +422,19 @@ def build_triage_graph(
     def route_model(state: PatientTriageState) -> dict[str, Any]:
         chosen_model, route_tier = choose_model(state["redacted_message"], explicit_model=model)
         messages: list[dict[str, Any]] = [{"role": "system", "content": _build_system_prompt()}]
-        messages.extend(state.get("redacted_history") or [])
+        redacted_history = state.get("redacted_history") or []
+        messages.extend(redacted_history)
+        if redacted_history:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "Ingat: jika tidak memanggil tool, jawaban akhir WAJIB berupa JSON murni "
+                        "sesuai skema (intent, triage_level, needs_human, recommended_doctor_ids, "
+                        "citations, reply) tanpa teks di luar JSON."
+                    ),
+                }
+            )
         messages.append({"role": "user", "content": state["redacted_message"]})
         return {
             "model": chosen_model,
@@ -377,17 +469,12 @@ def build_triage_graph(
             req_kwargs["tool_choice"] = "auto"
         response = llm.chat.completions.create(**req_kwargs)
 
-        prompt_tokens = state.get("prompt_tokens", 0)
-        completion_tokens = state.get("completion_tokens", 0)
-        total_tokens = state.get("total_tokens", 0)
-        usage = getattr(response, "usage", None)
-        if usage is not None:
-            p_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
-            c_tok = int(getattr(usage, "completion_tokens", 0) or 0)
-            t_tok = int(getattr(usage, "total_tokens", 0) or 0)
-            prompt_tokens += p_tok
-            completion_tokens += c_tok
-            total_tokens += t_tok or (p_tok + c_tok)
+        prompt_tokens, completion_tokens, total_tokens = _add_usage(
+            response,
+            state.get("prompt_tokens", 0),
+            state.get("completion_tokens", 0),
+            state.get("total_tokens", 0),
+        )
 
         assistant_msg = response.choices[0].message
         tool_calls = getattr(assistant_msg, "tool_calls", None) or []
@@ -420,44 +507,73 @@ def build_triage_graph(
                 "total_tokens": total_tokens,
             }
 
-        raw_content = _extract_json_text(assistant_msg.content or "")
         flags = list(state.get("guardrail_flags", []))
         trace = list(state.get("trace", []))
-        try:
-            parsed = json.loads(raw_content)
-            raw_citations = parsed.get("citations") or []
-            raw_doc_ids = parsed.get("recommended_doctor_ids") or []
+
+        def _finish(result: dict[str, Any]) -> dict[str, Any]:
             return {
                 "pending_tool_calls": [],
-                "intent": str(parsed.get("intent", "unknown")),
-                "triage_level": str(parsed.get("triage_level", "info")),
-                "needs_human": bool(parsed.get("needs_human", False)),
-                "citations": raw_citations if isinstance(raw_citations, list) else [],
-                "recommended_doctor_ids": raw_doc_ids if isinstance(raw_doc_ids, list) else [],
-                "reply": str(parsed["reply"]),
+                **result,
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "total_tokens": total_tokens,
                 "guardrail_flags": _dedupe(flags),
                 "trace": trace,
             }
-        except (json.JSONDecodeError, KeyError, ValueError):
-            flags.append("invalid_model_json")
-            trace.append("fallback_invalid_json")
-            return {
-                "pending_tool_calls": [],
+
+        raw_reply = assistant_msg.content or ""
+        parsed = _parse_model_json(raw_reply)
+        if parsed is not None:
+            return _finish(parsed)
+
+        salvaged = _salvage_plain_text(raw_reply, state)
+        if salvaged is not None:
+            flags.append("plain_text_recovered")
+            trace.append("salvage_plain_text")
+            return _finish(salvaged)
+
+        # Bounded 1-shot tool-free JSON retry for intermittent empty/malformed model outputs.
+        retry_response = llm.chat.completions.create(
+            model=state["model"],
+            messages=[
+                *state["messages"],
+                {
+                    "role": "user",
+                    "content": (
+                        "Tolong jawab ulang hanya dalam JSON murni yang valid dengan kunci: "
+                        "intent, triage_level, needs_human, recommended_doctor_ids, citations, reply."
+                    ),
+                },
+            ],
+            temperature=0,
+        )
+        prompt_tokens, completion_tokens, total_tokens = _add_usage(
+            retry_response, prompt_tokens, completion_tokens, total_tokens
+        )
+        retry_raw = retry_response.choices[0].message.content or ""
+        retry_parsed = _parse_model_json(retry_raw)
+        if retry_parsed is not None:
+            trace.append("json_retry_recovered")
+            return _finish(retry_parsed)
+
+        retry_salvaged = _salvage_plain_text(retry_raw, state)
+        if retry_salvaged is not None:
+            flags.append("plain_text_recovered")
+            trace.append("json_retry_salvage")
+            return _finish(retry_salvaged)
+
+        flags.append("invalid_model_json")
+        trace.append("fallback_invalid_json")
+        return _finish(
+            {
                 "intent": "unknown",
                 "triage_level": "info",
                 "needs_human": True,
                 "citations": [],
                 "recommended_doctor_ids": [],
                 "reply": "Maaf, pesan Anda sedang diteruskan ke tim admin RS Permata Sehat untuk bantuan lebih lanjut.",
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": total_tokens,
-                "guardrail_flags": _dedupe(flags),
-                "trace": trace,
             }
+        )
 
     def run_tools(state: PatientTriageState) -> dict[str, Any]:
         messages = list(state["messages"])

@@ -285,3 +285,103 @@ def test_booking_draft_rejects_unavailable_slot_and_cancellation_checks_status()
     )
     assert bad_cancel["ready"] is False
     assert "completed" in bad_cancel["error"]
+
+
+def test_plain_text_reply_after_tool_call_is_salvaged_and_broken_json_escalates(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = EscalationStore(tmp_path / "esc.db")
+    monkeypatch.setattr(api_main, "escalation_store", store)
+    monkeypatch.setattr(api_main, "vapor_client", MockVaporDoctorClient())
+
+    # Case 1: Model calls list_my_appointments, then replies in plain Indonesian text.
+    plain_stub = _StubLLM(
+        [
+            _mock_response(
+                tool_calls=[
+                    SimpleNamespace(
+                        id="a1",
+                        function=SimpleNamespace(name="list_my_appointments", arguments="{}"),
+                    )
+                ]
+            ),
+            _mock_response(
+                content=(
+                    "Anda punya janji temu dengan dr. Aris Pratama (2027-01-05 10:00). "
+                    "Mohon sebutkan alasan pembatalannya."
+                )
+            ),
+        ]
+    )
+    monkeypatch.setattr("graph.build_client", lambda: plain_stub)
+
+    client = TestClient(api_main.app)
+    resp1 = client.post(
+        "/api/ai/triage",
+        headers={"Authorization": "Bearer test-patient-jwt"},
+        json={"message": "cancel appointment dr aris"},
+    )
+    assert resp1.status_code == 200
+    data1 = resp1.json()
+    assert data1["needs_human"] is False
+    assert data1["intent"] == "appointment_cancellation"
+    assert "plain_text_recovered" in data1["guardrail_flags"]
+    assert "dr. Aris Pratama" in data1["reply"]
+
+    # Case 2: Empty content after tool call triggers 1-shot tool-free JSON retry and recovers.
+    retry_stub = _StubLLM(
+        [
+            _mock_response(
+                tool_calls=[
+                    SimpleNamespace(
+                        id="a2",
+                        function=SimpleNamespace(name="list_my_appointments", arguments="{}"),
+                    )
+                ]
+            ),
+            _mock_response(content=""),
+            _mock_response(
+                content=json.dumps(
+                    {
+                        "intent": "appointment_cancellation",
+                        "triage_level": "info",
+                        "needs_human": False,
+                        "recommended_doctor_ids": [],
+                        "citations": [],
+                        "reply": "Anda memiliki 1 janji temu aktif bersama dr. Aris Pratama.",
+                    }
+                )
+            ),
+        ]
+    )
+    monkeypatch.setattr("graph.build_client", lambda: retry_stub)
+
+    resp2 = client.post(
+        "/api/ai/triage",
+        headers={"Authorization": "Bearer test-patient-jwt"},
+        json={"message": "appointment saya kemana saja ya"},
+    )
+    assert resp2.status_code == 200
+    data2 = resp2.json()
+    assert data2["needs_human"] is False
+    assert "json_retry_recovered" in data2["trace"]
+    assert "dr. Aris Pratama" in data2["reply"]
+
+    # Case 3: Truncated/corrupted JSON on both initial and retry still escalates conservatively.
+    broken_stub = _StubLLM(
+        [
+            _mock_response(content='{"intent": "unknown", "reply":'),
+            _mock_response(content='{"intent": "unknown", "reply":'),
+        ]
+    )
+    monkeypatch.setattr("graph.build_client", lambda: broken_stub)
+
+    resp3 = client.post(
+        "/api/ai/triage",
+        headers={"Authorization": "Bearer test-patient-jwt"},
+        json={"message": "halo cek json rusak"},
+    )
+    assert resp3.status_code == 200
+    data3 = resp3.json()
+    assert data3["needs_human"] is True
+    assert "invalid_model_json" in data3["guardrail_flags"]
